@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import '../models/refund_item.dart';
+import 'refund_merge.dart';
 
 /// Persists all refund tracking data using encrypted storage (Android Keystore).
 /// Nothing is sent to any server. All data stays on this device.
@@ -37,41 +38,27 @@ class RefundStorageService {
     await _storage.write(key: _keyRefunds, value: jsonEncode(list));
   }
 
-  /// Merges new items with existing (by id), then saves. Returns updated list.
-  /// • Items whose ID is in the dismissed set are silently skipped — deleted
-  ///   false-positives will never resurface from subsequent SMS/email scans.
-  /// • If an existing item was manually completed, its status + reason are preserved.
-  /// • When an item transitions to completed, completedAt is stamped with now.
-  Future<List<RefundItem>> mergeAndSave(List<RefundItem> newItems) async {
-    final existing    = await loadRefunds();
-    final dismissed   = await loadDismissedIds();
-    final byId = {for (final r in existing) r.id: r};
-    for (final r in newItems) {
-      if (dismissed.contains(r.id)) continue;   // skip dismissed false-positives
-      final prev = byId[r.id];
-      if (prev != null && prev.manuallyCompleted) {
-        byId[r.id] = r.copyWith(
-          status: RefundStatus.completed,
-          manuallyCompleted: true,
-          description: prev.description,
-          // Preserve existing completedAt or stamp now if missing.
-          completedAt: prev.completedAt ?? DateTime.now(),
-        );
-      } else {
-        // Stamp completedAt when transitioning into completed for the first time.
-        final justCompleted = r.status == RefundStatus.completed &&
-            (prev == null || prev.status != RefundStatus.completed);
-        byId[r.id] = justCompleted
-            ? r.copyWith(completedAt: r.completedAt ?? DateTime.now())
-            : r;
-      }
-    }
-    final merged = byId.values.toList()
-      ..sort((a, b) => (b.detectedAt ?? DateTime(0))
-          .compareTo(a.detectedAt ?? DateTime(0)));
-    await saveRefunds(merged);
-    return merged;
+  // Serialises read-modify-write cycles (splash scan + dashboard scan can overlap).
+  static Future<void> _lock = Future.value();
+  static Future<T> locked<T>(Future<T> Function() fn) {
+    final run = _lock.then((_) => fn());
+    _lock = run.then((_) {}, onError: (_) {});
+    return run;
   }
+
+  /// Merges freshly scanned items into storage and returns the updated list.
+  /// See [RefundMerger]: user edits (notes, archive, manual completion) are never
+  /// overwritten, status only moves forward, duplicates across SMS/email are
+  /// folded together, and dismissed ids never come back.
+  Future<List<RefundItem>> mergeAndSave(List<RefundItem> newItems) => locked(() async {
+        final merged = RefundMerger.merge(
+          await loadRefunds(),
+          newItems,
+          await loadDismissedIds(),
+        );
+        await saveRefunds(merged);
+        return merged;
+      });
 
   Future<RefundItem?> getRefundById(String id) async {
     final list = await loadRefunds();

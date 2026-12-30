@@ -10,6 +10,7 @@ import '../../core/theme/responsive.dart';
 import '../../models/refund_item.dart';
 import '../../models/refund_timeline_step.dart';
 import '../../services/refund_storage_service.dart';
+import '../orders/linked_order_card.dart';
 
 class RefundDetailScreen extends StatefulWidget {
   const RefundDetailScreen({super.key, required this.refundId});
@@ -606,6 +607,7 @@ class _RefundDetailScreenState extends State<RefundDetailScreen>
               ),
               const SizedBox(height: 14),
             ],
+            if (refund.linkedOrderId != null) LinkedOrderCard(orderId: refund.linkedOrderId!),
             // ── Refund source info card ──────────────────────────────────
             _RefundInfoCard(refund: refund, onEditCurrency: () => _showCurrencyPicker(context)),
             const SizedBox(height: 20),

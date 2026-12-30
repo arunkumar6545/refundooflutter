@@ -12,7 +12,11 @@ import '../../core/theme/responsive.dart';
 import '../../core/widgets/app_logo.dart';
 import '../../core/widgets/app_drawer.dart';
 import '../../models/refund_item.dart';
+import '../../services/order_storage_service.dart';
+import '../../services/refund_insights.dart';
+import '../../services/scan_result.dart';
 import '../../services/refund_storage_service.dart';
+import 'tracking_insights.dart';
 import '../../services/sms_scanner_service.dart';
 import '../../services/email_scanner_service.dart';
 import '../../services/auth_service.dart';
@@ -80,7 +84,11 @@ class _DashboardScreenState extends State<DashboardScreen>
   Timer? _searchDebounce;
 
   double get _pendingAmount {
-    final pending = _refunds.where((r) => r.status != RefundStatus.completed);
+    // Only the dominant currency, so the amount always matches [_pendingCurrency]
+    // (adding $10 to ₹500 would show a meaningless "₹510").
+    final cur = _pendingCurrency;
+    final pending = _refunds
+        .where((r) => r.status != RefundStatus.completed && r.currency == cur);
     return pending.fold(0.0, (sum, r) => sum + r.amount);
   }
 
@@ -233,7 +241,9 @@ class _DashboardScreenState extends State<DashboardScreen>
       vsync: this,
       duration: const Duration(milliseconds: 800),
     );
-    _loadRefunds();
+    _loadRefunds().then((_) {
+      if (mounted) _autoSync();
+    });
   }
 
   @override
@@ -415,52 +425,77 @@ class _DashboardScreenState extends State<DashboardScreen>
     AdService.instance.showSessionInterstitial();
   }
 
-  Future<void> _quickSync() async {
+  /// Re-scan automatically on launch when the last scan is stale, so the user
+  /// never has to remember to tap sync (and the splash no longer blocks on it).
+  Future<void> _autoSync() async {
+    final prefs = await SharedPreferences.getInstance();
+    final last = prefs.getInt('last_sync_ms') ?? 0;
+    final age = DateTime.now().millisecondsSinceEpoch - last;
+    if (age > const Duration(minutes: 30).inMilliseconds && mounted) {
+      await _quickSync(silent: true);
+    }
+  }
+
+  /// Scans SMS + email, stores refunds and orders, links them, and refreshes.
+  /// [silent] suppresses the "nothing new" message for background syncs.
+  Future<void> _quickSync({bool silent = false}) async {
     if (_syncing) return; // guard against rapid double-tap
     setState(() => _syncing = true);
-    final prefs = await SharedPreferences.getInstance();
-    var newCount = 0;
+    var failed = false;
+    var newRefunds = 0, newOrders = 0;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final orderStore = OrderStorageService();
+      final refundsBefore = (await _storage.loadRefunds()).length;
+      final ordersBefore = (await orderStore.loadOrders()).length;
+      final found = <ScanResult>[];
 
-    // ── SMS scan (all messages) ──────────────────────────────────────────
-    // Treat "never configured" the same as "enabled" so a fresh install /
-    // reinstall (which wipes SharedPreferences) still works on first sync.
-    final smsExplicitlyDisabled =
-        prefs.containsKey('sms_enabled') && !(prefs.getBool('sms_enabled')!);
-    if (!smsExplicitlyDisabled && Platform.isAndroid) {
-      final fromSms = await _smsScanner.scanInbox(); // requests permission internally
-      newCount += fromSms.length;
-      if (fromSms.isNotEmpty) await _storage.mergeAndSave(fromSms);
-      // Persist the flag so the settings screen reflects the granted state
-      if (await _smsScanner.hasPermission) {
-        await prefs.setBool('sms_enabled', true);
+      // SMS: treat "never configured" the same as "enabled" so a fresh install
+      // (which wipes SharedPreferences) still works on first sync.
+      final smsExplicitlyDisabled =
+          prefs.containsKey('sms_enabled') && !(prefs.getBool('sms_enabled')!);
+      if (!smsExplicitlyDisabled && Platform.isAndroid) {
+        found.add(await _smsScanner.scanAll()); // requests permission internally
+        if (await _smsScanner.hasPermission) await prefs.setBool('sms_enabled', true);
       }
-    }
+      if (await _emailScanner.isEnabled && _auth.currentUser != null) {
+        found.add(await _emailScanner.scanAll());
+      }
 
-    // ── Email scan (last 30 days) ────────────────────────────────────────
-    final emailEnabled = await _emailScanner.isEnabled;
-    if (emailEnabled && _auth.currentUser != null) {
-      final fromEmail = await _emailScanner.scanInbox();
-      newCount += fromEmail.length;
-      if (fromEmail.isNotEmpty) await _storage.mergeAndSave(fromEmail);
-    }
+      final refunds = [for (final r in found) ...r.refunds];
+      if (refunds.isNotEmpty) await _storage.mergeAndSave(refunds);
+      // Always link: a new refund may belong to an order scanned earlier.
+      final orders = await orderStore.mergeAndLink([for (final r in found) ...r.orders]);
 
-    final merged = await _storage.loadRefunds();
+      newRefunds = (await _storage.loadRefunds()).length - refundsBefore;
+      newOrders = orders.length - ordersBefore;
+      await prefs.setInt('last_sync_ms', DateTime.now().millisecondsSinceEpoch);
+    } catch (_) {
+      failed = true;
+    } finally {
+      if (mounted) setState(() => _syncing = false);
+    }
     if (!mounted) return;
-    setState(() {
-      _refunds = merged;
-      _syncing = false;
-      _rebuildDerived();
-    });
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          newCount > 0
-              ? 'Found $newCount refund(s). All data saved locally.'
-              : 'No new refunds found this time.',
-        ),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
+    await _loadRefunds(showLoader: false);
+    if (!mounted) return;
+
+    final parts = <String>[
+      if (newRefunds > 0) '$newRefunds new refund${newRefunds == 1 ? '' : 's'}',
+      if (newOrders > 0) '$newOrders new order${newOrders == 1 ? '' : 's'}',
+    ];
+    if (failed) {
+      _toast('Could not finish scanning. Tap sync to try again.');
+    } else if (parts.isNotEmpty) {
+      _toast('Found ${parts.join(' and ')}. Saved on this device only.');
+    } else if (!silent) {
+      _toast('You are up to date.');
+    }
+  }
+
+  void _toast(String message) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message), behavior: SnackBarBehavior.floating));
   }
 
   @override
@@ -502,6 +537,18 @@ class _DashboardScreenState extends State<DashboardScreen>
                           SliverToBoxAdapter(child: _buildAppBar(context, tablet)),
                           SliverToBoxAdapter(child: _buildHeadline(context)),
                           SliverToBoxAdapter(child: _buildStatsRow(context)),
+                          SliverToBoxAdapter(
+                            child: TrackingInsights(
+                              insights: RefundInsights(_refunds),
+                              onOpen: (item) => context.push('/refund/${item.id}'),
+                              onShowOverdue: () => setState(() {
+                                _filterKind = _DashboardFilterKind.all;
+                                _filterCategory = null;
+                                _chipFilter = 'Overdue';
+                                _rebuildDerived();
+                              }),
+                            ),
+                          ),
                           SliverToBoxAdapter(
                               child: _buildSectionHeader(context, 'Refund Categories', 'View all')),
                           SliverToBoxAdapter(child: _buildCategoriesTreemap(context, constraints.maxWidth)),
@@ -616,7 +663,7 @@ class _DashboardScreenState extends State<DashboardScreen>
                             });
                           },
                           child: _SyncFab(
-                            onPressed: _syncing ? null : _quickSync,
+                            onPressed: _syncing ? null : () => _quickSync(),
                             syncing: _syncing,
                           ),
                         ),
@@ -817,6 +864,18 @@ class _DashboardScreenState extends State<DashboardScreen>
     );
   }
 
+  /// Data-driven replacement for the old hard-coded "3-5 business days" text.
+  String _headlineSubtitle() {
+    final ins = RefundInsights(_refunds);
+    final next = ins.nextArrival;
+    if (next != null) {
+      return 'Next up: ${next.merchantName} ${next.formattedAmount}, '
+          '${dueLabel(next.expectedByDate!, ins.now)}';
+    }
+    if (ins.overdue.isNotEmpty) return 'Some refunds are late - tap below to follow up';
+    return _countTo > 0 ? 'Waiting on your refunds' : 'Sync to scan for new refunds';
+  }
+
   Widget _buildHeadline(BuildContext context) {
     final slideAnim = Tween<Offset>(
       begin: const Offset(0, 0.3),
@@ -882,9 +941,7 @@ class _DashboardScreenState extends State<DashboardScreen>
               ),
               const SizedBox(height: 8),
               Text(
-                _countTo > 0
-                    ? 'Estimated arrival in 3-5 business days'
-                    : 'Sync to scan for new refunds',
+                _headlineSubtitle(),
                 style: Theme.of(context).textTheme.bodySmall,
                 textAlign: TextAlign.center,
               ),

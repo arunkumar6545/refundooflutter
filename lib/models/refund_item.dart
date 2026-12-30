@@ -103,6 +103,7 @@ class RefundItem {
     this.notes = const [],
     this.archived = false,
     this.completedAt,
+    this.linkedOrderId,
   });
 
   final String id;
@@ -143,6 +144,8 @@ class RefundItem {
   /// Timestamp when the item transitioned to completed status.
   /// Used to drive the 1-day auto-archive timer.
   final DateTime? completedAt;
+  /// Id of the tracked [OrderItem] this refund belongs to (where it was bought).
+  final String? linkedOrderId;
 
   /// Formatted amount string, e.g. "₹499.00" or "$34.99"
   String get formattedAmount => '$currency${amount.toStringAsFixed(2)}';
@@ -204,6 +207,7 @@ class RefundItem {
     List<RefundNote>? notes,
     bool? archived,
     DateTime? completedAt,
+    String? linkedOrderId,
   }) {
     return RefundItem(
       id: id ?? this.id,
@@ -228,6 +232,7 @@ class RefundItem {
       notes: notes ?? this.notes,
       archived: archived ?? this.archived,
       completedAt: completedAt ?? this.completedAt,
+      linkedOrderId: linkedOrderId ?? this.linkedOrderId,
     );
   }
 
@@ -310,6 +315,7 @@ class RefundItem {
       'notes': notes.map((n) => n.toJson()).toList(),
       'archived': archived,
       'completedAt': completedAt?.toIso8601String(),
+      'linkedOrderId': linkedOrderId,
     };
   }
 
@@ -350,6 +356,7 @@ class RefundItem {
       completedAt: json['completedAt'] != null
           ? DateTime.tryParse(json['completedAt'] as String)
           : null,
+      linkedOrderId: json['linkedOrderId'] as String?,
     );
   }
 }

@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -8,12 +7,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/widgets/app_logo.dart';
 import '../../services/auth_service.dart';
-import '../../services/refund_storage_service.dart';
-import '../../services/sms_scanner_service.dart';
 
-// ─── Phase state machine ───────────────────────────────────────────────────
-enum _Phase { loading, syncing, done }
-
+/// Launch screen: a short branded moment while the session is restored, then
+/// straight to the right place. It never blocks on scanning messages - the
+/// dashboard syncs in the background and shows progress there.
 class SplashScreen extends StatefulWidget {
   const SplashScreen({super.key});
 
@@ -21,173 +18,174 @@ class SplashScreen extends StatefulWidget {
   State<SplashScreen> createState() => _SplashScreenState();
 }
 
-class _SplashScreenState extends State<SplashScreen>
-    with TickerProviderStateMixin {
-  _Phase _phase = _Phase.loading;
-  int _newCount = 0;
+class _SplashScreenState extends State<SplashScreen> with TickerProviderStateMixin {
+  // Shortest time the intro stays up so it never flashes by.
+  static const _minShow = Duration(milliseconds: 2000);
+  // Google silent sign-in can hang with a bad connection; never wait longer.
+  static const _restoreTimeout = Duration(seconds: 6);
 
-  // Radar pulse (repeats during sync)
-  late final AnimationController _radarCtrl;
-  // Check-mark pop (plays once on done)
-  late final AnimationController _checkCtrl;
-  // Fade for the status text
-  late final AnimationController _textCtrl;
+  late final AnimationController _intro = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1900),
+  );
+  late final AnimationController _loop = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 2400),
+  );
+
+  late final Animation<double> _logoAnim =
+      CurvedAnimation(parent: _intro, curve: const Interval(0.0, 0.85));
+
+  bool _started = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_started) return;
+    _started = true;
+    if (MediaQuery.of(context).disableAnimations) {
+      _intro.value = 1; // reduced motion: show the final state, no looping
+    } else {
+      _intro.forward();
+      _loop.repeat();
+    }
+  }
 
   @override
   void initState() {
     super.initState();
-    _radarCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1800),
-    )..repeat();
-
-    _checkCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 700),
-    );
-
-    _textCtrl = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 350),
-    )..value = 1;
-
-    _navigate();
+    _route();
   }
 
   @override
   void dispose() {
-    _radarCtrl.dispose();
-    _checkCtrl.dispose();
-    _textCtrl.dispose();
+    _intro.dispose();
+    _loop.dispose();
     super.dispose();
   }
 
-  Future<void> _navigate() async {
-    // ── Phase 1 : restore session ──────────────────────────────────────────
-    final results = await Future.wait([
-      AuthService().restoreSession(),
-      SharedPreferences.getInstance(),
-      Future.delayed(const Duration(milliseconds: 900)),
+  Future<void> _route() async {
+    final prefs = await SharedPreferences.getInstance();
+    final wasSignedIn = prefs.getBool('auth_signed_in') ?? false;
+
+    final results = await Future.wait<bool>([
+      AuthService()
+          .restoreSession()
+          .timeout(_restoreTimeout, onTimeout: () => wasSignedIn)
+          .catchError((_) => wasSignedIn),
+      Future.delayed(_minShow, () => true),
     ]);
     if (!mounted) return;
 
-    final isSignedIn = results[0] as bool;
-    final prefs      = results[1] as SharedPreferences;
-
-    if (!isSignedIn) {
+    if (!results[0]) {
       context.go('/login');
-      return;
-    }
-
-    final hasSetup = prefs.getBool('has_completed_setup') ?? false;
-    if (!hasSetup) {
+    } else if (!(prefs.getBool('has_completed_setup') ?? false)) {
       context.go('/permissions');
-      return;
+    } else {
+      context.go('/dashboard');
     }
-
-    // ── Phase 2 : optional SMS scan ───────────────────────────────────────
-    final smsExplicitlyDisabled =
-        prefs.containsKey('sms_enabled') && !(prefs.getBool('sms_enabled')!);
-
-    if (!smsExplicitlyDisabled && Platform.isAndroid) {
-      // Request permission before showing the animation so the OS dialog
-      // doesn't pop up mid-radar.
-      final scanner = SmsScannerService();
-      final granted = await scanner.requestPermission();
-
-      if (granted) {
-        // Transition text out, then switch phase
-        await _textCtrl.reverse();
-        if (!mounted) return;
-        setState(() => _phase = _Phase.syncing);
-        await _textCtrl.forward();
-
-        try {
-          final items = await scanner.scanInbox();
-          await Future.delayed(const Duration(milliseconds: 400)); // min visual time
-          final count = items.length;
-          if (items.isNotEmpty) {
-            await RefundStorageService().mergeAndSave(items);
-          }
-          await prefs.setBool('sms_enabled', true);
-
-          if (!mounted) return;
-
-          // ── Phase 3 : done ─────────────────────────────────────────────
-          await _textCtrl.reverse();
-          setState(() {
-            _phase    = _Phase.done;
-            _newCount = count;
-          });
-          _radarCtrl.stop();
-          await _textCtrl.forward();
-          await _checkCtrl.forward();
-          await Future.delayed(const Duration(milliseconds: 1600));
-        } catch (_) {
-          // Scan failed — skip to dashboard silently
-        }
-      }
-    }
-
-    if (!mounted) return;
-    context.go('/dashboard');
   }
-
-  // ── UI ────────────────────────────────────────────────────────────────────
 
   @override
   Widget build(BuildContext context) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final bg = isDark ? AppColors.backgroundDark : AppColors.backgroundLight;
-
+    final text = Theme.of(context).textTheme;
     return Scaffold(
-      backgroundColor: bg,
-      body: PopScope(
-        canPop: false, // lock back button during sync
+      body: DecoratedBox(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xFF0B1730), Color(0xFF0A4B57)],
+          ),
+        ),
         child: SafeArea(
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              const Spacer(flex: 2),
-
-              // ── Logo ──────────────────────────────────────────────────────
-              const Center(child: AppLogo(size: 96, borderRadius: 26)),
-              const SizedBox(height: 20),
-              Text(
-                'Refundoo',
-                textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-                      fontWeight: FontWeight.w800,
-                      color: Theme.of(context).colorScheme.onSurface,
-                    ),
-              ),
-
-              const Spacer(flex: 1),
-
-              // ── Central animation area ─────────────────────────────────────
-              Center(
-                child: SizedBox(
-                  width: 200,
-                  height: 200,
-                  child: _phase == _Phase.done
-                      ? _DoneWidget(controller: _checkCtrl, count: _newCount)
-                      : _phase == _Phase.syncing
-                          ? _RadarWidget(controller: _radarCtrl)
-                          : _LoadingSpinner(),
-                ),
-              ),
-
-              const SizedBox(height: 28),
-
-              // ── Status text ───────────────────────────────────────────────
-              Center(
-                child: FadeTransition(
-                  opacity: _textCtrl,
-                  child: _StatusText(phase: _phase, count: _newCount),
-                ),
-              ),
-
               const Spacer(flex: 3),
+              SizedBox(
+                width: 240,
+                height: 240,
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    // Soft expanding rings behind the logo.
+                    AnimatedBuilder(
+                      animation: _loop,
+                      builder: (_, __) => CustomPaint(
+                        size: const Size(240, 240),
+                        painter: _RingsPainter(_loop.value, _intro.value),
+                      ),
+                    ),
+                    AppLogo(
+                      size: 112,
+                      borderRadius: 30,
+                      showGlow: false, // the rings give depth; a glow looks like a slab on dark
+                      animation: _logoAnim,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 24),
+              _Rise(
+                controller: _intro,
+                from: 0.35,
+                child: Text(
+                  'Refundoo',
+                  style: text.headlineMedium?.copyWith(
+                    color: Colors.white,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.5,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              _Rise(
+                controller: _intro,
+                from: 0.5,
+                child: Text(
+                  'Every refund, tracked.',
+                  style: text.bodyMedium?.copyWith(color: Colors.white70),
+                ),
+              ),
+              const Spacer(flex: 3),
+              _Rise(
+                controller: _intro,
+                from: 0.6,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 48),
+                  child: Column(
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(4),
+                        child: SizedBox(
+                          height: 4,
+                          child: AnimatedBuilder(
+                            animation: _loop,
+                            builder: (_, __) => CustomPaint(
+                              size: const Size(double.infinity, 4),
+                              painter: _BarPainter(_loop.value),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 20),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          const Icon(Icons.lock_outline_rounded,
+                              size: 14, color: Colors.white54),
+                          const SizedBox(width: 6),
+                          Text(
+                            'Your messages are read on this device only',
+                            style: text.bodySmall?.copyWith(color: Colors.white54),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 28),
             ],
           ),
         ),
@@ -196,222 +194,76 @@ class _SplashScreenState extends State<SplashScreen>
   }
 }
 
-// ─── Loading spinner (phase: loading) ─────────────────────────────────────
-class _LoadingSpinner extends StatelessWidget {
-  @override
-  Widget build(BuildContext context) {
-    return const Center(
-      child: SizedBox(
-        width: 40,
-        height: 40,
-        child: CircularProgressIndicator(
-          strokeWidth: 3,
-          valueColor: AlwaysStoppedAnimation<Color>(AppColors.primary),
-        ),
-      ),
-    );
-  }
-}
+/// Fades and lifts [child] in, starting at [from] (0..1) of the intro.
+class _Rise extends StatelessWidget {
+  const _Rise({required this.controller, required this.from, required this.child});
 
-// ─── Radar rings (phase: syncing) ─────────────────────────────────────────
-class _RadarWidget extends StatelessWidget {
-  const _RadarWidget({required this.controller});
   final AnimationController controller;
+  final double from;
+  final Widget child;
 
   @override
   Widget build(BuildContext context) {
+    final curve = CurvedAnimation(
+      parent: controller,
+      curve: Interval(from, math.min(1.0, from + 0.45), curve: Curves.easeOutCubic),
+    );
     return AnimatedBuilder(
-      animation: controller,
-      builder: (_, __) => CustomPaint(
-        painter: _RadarPainter(controller.value, AppColors.primary),
-        child: Center(
-          child: Container(
-            width: 64,
-            height: 64,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: AppColors.primary.withValues(alpha: 0.12),
-              border: Border.all(
-                color: AppColors.primary.withValues(alpha: 0.5),
-                width: 2,
-              ),
-            ),
-            child: const Icon(
-              Icons.wifi_tethering_rounded,
-              color: AppColors.primary,
-              size: 30,
-            ),
-          ),
-        ),
+      animation: curve,
+      builder: (_, c) => Opacity(
+        opacity: curve.value,
+        child: Transform.translate(offset: Offset(0, (1 - curve.value) * 14), child: c),
       ),
+      child: child,
     );
   }
 }
 
-class _RadarPainter extends CustomPainter {
-  _RadarPainter(this.t, this.color);
+class _RingsPainter extends CustomPainter {
+  _RingsPainter(this.t, this.reveal);
+
   final double t;
-  final Color color;
+  final double reveal;
 
   @override
   void paint(Canvas canvas, Size size) {
-    final cx = size.width / 2;
-    final cy = size.height / 2;
-    const rings = 3;
-
-    for (var i = 0; i < rings; i++) {
-      final phase   = (t + i / rings) % 1.0;
-      final radius  = 38 + phase * 62; // expands from 38 to 100
-      final opacity = (1 - phase) * 0.55;
-      final paint   = Paint()
-        ..color      = color.withValues(alpha: opacity)
-        ..style      = PaintingStyle.stroke
-        ..strokeWidth = 1.8;
-      canvas.drawCircle(Offset(cx, cy), radius, paint);
+    final c = size.center(Offset.zero);
+    for (var i = 0; i < 3; i++) {
+      final p = (t + i / 3) % 1.0;
+      final r = 62 + p * 58;
+      canvas.drawCircle(
+        c,
+        r,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6
+          ..color = AppColors.primary.withValues(alpha: (1 - p) * 0.35 * reveal),
+      );
     }
   }
 
   @override
-  bool shouldRepaint(_RadarPainter old) => old.t != t;
+  bool shouldRepaint(_RingsPainter old) => old.t != t || old.reveal != reveal;
 }
 
-// ─── Done checkmark (phase: done) ─────────────────────────────────────────
-class _DoneWidget extends StatelessWidget {
-  const _DoneWidget({required this.controller, required this.count});
-  final AnimationController controller;
-  final int count;
+/// Indeterminate bar: a short bright segment sliding across a faint track.
+class _BarPainter extends CustomPainter {
+  _BarPainter(this.t);
+
+  final double t;
 
   @override
-  Widget build(BuildContext context) {
-    final scale = CurvedAnimation(
-      parent: controller,
-      curve: Curves.elasticOut,
-    );
-
-    return Center(
-      child: ScaleTransition(
-        scale: scale,
-        child: Container(
-          width: 96,
-          height: 96,
-          decoration: const BoxDecoration(
-            shape: BoxShape.circle,
-            color: AppColors.success,
-          ),
-          child: const Icon(Icons.check_rounded, color: Colors.white, size: 52),
-        ),
-      ),
+  void paint(Canvas canvas, Size size) {
+    final track = Paint()..color = Colors.white.withValues(alpha: 0.12);
+    canvas.drawRect(Offset.zero & size, track);
+    final w = size.width * 0.3;
+    final x = (size.width + w) * Curves.easeInOut.transform(t) - w;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(Rect.fromLTWH(x, 0, w, size.height), const Radius.circular(4)),
+      Paint()..color = AppColors.primary,
     );
   }
-}
-
-// ─── Status text ──────────────────────────────────────────────────────────
-class _StatusText extends StatelessWidget {
-  const _StatusText({required this.phase, required this.count});
-  final _Phase phase;
-  final int count;
 
   @override
-  Widget build(BuildContext context) {
-    final (title, subtitle) = switch (phase) {
-      _Phase.loading => ('Loading…', ''),
-      _Phase.syncing => ('Scanning messages', 'Looking for new refunds…'),
-      _Phase.done    => count > 0
-          ? ('Found $count refund${count == 1 ? '' : 's'}!',
-             'All data saved on your device')
-          : ('All caught up!', 'No new refunds found'),
-    };
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.center,
-      children: [
-        Text(
-          title,
-          textAlign: TextAlign.center,
-          style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w700,
-                color: phase == _Phase.done && count > 0
-                    ? AppColors.success
-                    : Theme.of(context).colorScheme.onSurface,
-              ),
-        ),
-        if (subtitle.isNotEmpty) ...[
-          const SizedBox(height: 4),
-          Text(
-            subtitle,
-            textAlign: TextAlign.center,
-            style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                  color: AppColors.textMuted,
-                ),
-          ),
-        ],
-        // Animated dots during syncing
-        if (phase == _Phase.syncing) ...[
-          const SizedBox(height: 12),
-          const _BouncingDots(),
-        ],
-      ],
-    );
-  }
-}
-
-// ─── Three bouncing dots ───────────────────────────────────────────────────
-class _BouncingDots extends StatefulWidget {
-  const _BouncingDots();
-
-  @override
-  State<_BouncingDots> createState() => _BouncingDotsState();
-}
-
-class _BouncingDotsState extends State<_BouncingDots>
-    with TickerProviderStateMixin {
-  late final List<AnimationController> _ctrls;
-
-  @override
-  void initState() {
-    super.initState();
-    _ctrls = List.generate(3, (i) {
-      final c = AnimationController(
-        vsync: this,
-        duration: const Duration(milliseconds: 500),
-      );
-      Future.delayed(Duration(milliseconds: i * 130), () {
-        if (mounted) c.repeat(reverse: true);
-      });
-      return c;
-    });
-  }
-
-  @override
-  void dispose() {
-    for (final c in _ctrls) c.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: List.generate(3, (i) {
-        return AnimatedBuilder(
-          animation: _ctrls[i],
-          builder: (_, __) {
-            final dy = -6.0 * math.sin(_ctrls[i].value * math.pi);
-            return Transform.translate(
-              offset: Offset(0, dy),
-              child: Container(
-                width: 7,
-                height: 7,
-                margin: const EdgeInsets.symmetric(horizontal: 3),
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: AppColors.primary.withValues(alpha: 0.7),
-                ),
-              ),
-            );
-          },
-        );
-      }),
-    );
-  }
+  bool shouldRepaint(_BarPainter old) => old.t != t;
 }

@@ -59,6 +59,11 @@ class ExportService {
 
   static String _p(int n) => n.toString().padLeft(2, '0');
 
-  // Escape double-quotes inside CSV fields.
-  static String _esc(String s) => s.replaceAll('"', '""');
+  /// Escapes quotes and neutralises spreadsheet formulas: merchant names, order
+  /// ids and notes come from untrusted SMS/email text, and a value starting with
+  /// = + - @ would execute as a formula when opened in Excel/Sheets.
+  static String _esc(String s) {
+    final safe = RegExp(r'^[=+\-@\t\r]').hasMatch(s) ? "'$s" : s;
+    return safe.replaceAll('"', '""');
+  }
 }

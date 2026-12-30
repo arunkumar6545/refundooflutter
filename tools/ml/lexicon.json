@@ -1,0 +1,102 @@
+{
+ "refund": [
+  "refund",
+  "reimburs",
+  "chargeback",
+  "money back",
+  "credited back",
+  "sent back",
+  "put back",
+  "returned to your",
+  "reversal",
+  "reversed",
+  "reverse"
+ ],
+ "debit": [
+  "debited",
+  "spent",
+  "withdrawn",
+  "purchase of",
+  "paid to",
+  "charged"
+ ],
+ "promo": [
+  "cashback",
+  "offer",
+  "discount",
+  "% off",
+  " off on",
+  "coupon",
+  "lucky",
+  "flat ",
+  "promo",
+  "voucher",
+  "deal"
+ ],
+ "policy": [
+  "policy",
+  "terms",
+  "t&c",
+  "eligible",
+  "how to",
+  "if you",
+  "can claim",
+  "may be eligible",
+  "to get a",
+  "want to"
+ ],
+ "otp": [
+  "otp",
+  "one time password",
+  "cvv",
+  "do not share"
+ ],
+ "income": [
+  "salary",
+  "neft",
+  "dividend",
+  "interest credited",
+  "payroll"
+ ],
+ "done": [
+  "has been",
+  "have been",
+  "is complete",
+  "successfully",
+  "processed",
+  "initiated",
+  "approved",
+  "issued",
+  "completed"
+ ],
+ "cancel": [
+  "cancel",
+  "return",
+  "failed",
+  "unsuccessful",
+  "declined",
+  "missing item"
+ ],
+ "credit": [
+  "credited",
+  "credit alert",
+  "received",
+  "transferred"
+ ],
+ "future": [
+  "will be",
+  "will reflect",
+  "eta",
+  "expect",
+  "within"
+ ],
+ "bill": [
+  "due on",
+  "bill of",
+  "statement",
+  "minimum due",
+  "emi",
+  "renews",
+  "reminder"
+ ]
+}

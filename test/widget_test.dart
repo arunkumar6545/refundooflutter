@@ -1,30 +1,61 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:refundoo/features/dashboard/tracking_insights.dart';
+import 'package:refundoo/models/refund_item.dart';
+import 'package:refundoo/services/refund_insights.dart';
 
-import 'package:refundoo/main.dart';
+RefundItem _r(String id, int ageDays, int eta) => RefundItem(
+      id: id,
+      merchantName: 'Amazon',
+      amount: 499,
+      status: RefundStatus.processing,
+      source: RefundSource.sms,
+      detectedAt: DateTime.now().subtract(Duration(days: ageDays)),
+      estimatedDays: eta,
+    );
+
+Widget _host(List<RefundItem> items, {VoidCallback? onOverdue}) => MaterialApp(
+      home: Scaffold(
+        body: SingleChildScrollView(
+          child: TrackingInsights(
+            insights: RefundInsights(items),
+            onOpen: (_) {},
+            onShowOverdue: onOverdue ?? () {},
+          ),
+        ),
+      ),
+    );
 
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
-    await tester.pumpWidget(const MyApp());
+  testWidgets('shows next arrival and animates the ring to its value', (tester) async {
+    await tester.pumpWidget(_host([_r('a', 2, 4)]));
+    await tester.pumpAndSettle();
+    expect(find.text('NEXT TO ARRIVE'), findsOneWidget);
+    expect(find.textContaining('Amazon'), findsWidgets);
+    expect(find.textContaining('due in 2 days'), findsOneWidget);
+    expect(find.text('50%'), findsOneWidget);
+  });
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
+  testWidgets('overdue banner appears and is tappable', (tester) async {
+    var tapped = false;
+    await tester.pumpWidget(_host([_r('late', 20, 5)], onOverdue: () => tapped = true));
+    await tester.pump(const Duration(milliseconds: 600));
+    expect(find.textContaining('late'), findsWidgets);
+    await tester.tap(find.textContaining('Tap to follow up'));
+    expect(tapped, isTrue);
+  });
 
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
+  testWidgets('renders nothing when there is nothing to track', (tester) async {
+    await tester.pumpWidget(_host([]));
+    expect(find.text('NEXT TO ARRIVE'), findsNothing);
+  });
+
+  testWidgets('reduced motion renders the final state immediately', (tester) async {
+    await tester.pumpWidget(MediaQuery(
+      data: const MediaQueryData(disableAnimations: true),
+      child: _host([_r('a', 2, 4)]),
+    ));
     await tester.pump();
-
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+    expect(find.text('50%'), findsOneWidget);
   });
 }

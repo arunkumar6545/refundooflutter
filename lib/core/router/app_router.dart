@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import '../../features/orders/orders_screen.dart';
 import '../../features/dashboard/dashboard_screen.dart';
 import '../../features/permissions/sync_permissions_screen.dart';
 import '../../features/profile/profile_screen.dart';
@@ -120,6 +121,11 @@ GoRouter createAppRouter() {
         path: '/reports',
         pageBuilder: (context, state) =>
             _slidePage(context: context, state: state, child: const ReportsScreen()),
+      ),
+      GoRoute(
+        path: '/orders',
+        pageBuilder: (context, state) =>
+            _slidePage(context: context, state: state, child: const OrdersScreen()),
       ),
       GoRoute(
         path: '/archive',

@@ -4,9 +4,13 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/order_item.dart';
 import '../models/refund_item.dart';
 import 'auth_service.dart';
+import 'ml/refund_ml.dart';
+import 'order_service.dart';
 import 'refund_detection_service.dart';
+import 'scan_result.dart';
 
 /// Scans Gmail inbox for refund-related emails (last 30 days only).
 /// Uses the Gmail REST API with the access token from Google Sign-In.
@@ -24,6 +28,7 @@ class EmailScannerService {
   );
 
   final RefundDetectionService _detector = RefundDetectionService();
+  final OrderDetector _orderDetector = OrderDetector();
   final AuthService _auth = AuthService();
 
   Future<bool> get isEnabled async {
@@ -87,90 +92,111 @@ class EmailScannerService {
     return list.isEmpty ? null : list.first;
   }
 
-  /// Scan Gmail inbox for refund emails from the last 30 days.
-  /// Returns parsed [RefundItem]s.
-  Future<List<RefundItem>> scanInbox() async {
+  static const _refundQuery =
+      '(refund OR "amount credited" OR "money returned" OR "refund initiated" OR "refund processed" OR "cashback")';
+  static const _orderQuery =
+      '("order confirmed" OR "order placed" OR "thank you for your order" OR "order confirmation" OR "your order" OR "booking confirmed")';
+
+  /// Refunds only (kept for existing callers).
+  Future<List<RefundItem>> scanInbox() async => (await scanAll()).refunds;
+
+  /// Scan Gmail (last 30 days) for refund emails and order confirmations.
+  Future<ScanResult> scanAll() async {
     final account = _auth.currentUser;
-    if (account == null) return [];
+    if (account == null) return ScanResult.empty;
+    await RefundMl.ensureLoaded();
 
     try {
       final auth = await account.authentication;
       final token = auth.accessToken;
-      if (token == null || token.isEmpty) return [];
+      if (token == null || token.isEmpty) return ScanResult.empty;
 
-      // Build Gmail query: refund-related keywords, last 30 days
       final since = DateTime.now().subtract(const Duration(days: 30));
-      final afterStr =
+      final after =
           '${since.year}/${since.month.toString().padLeft(2, '0')}/${since.day.toString().padLeft(2, '0')}';
-      const keywords =
-          '(refund OR "amount credited" OR "money returned" OR "refund initiated" OR "refund processed" OR "cashback")';
-      final query = Uri.encodeComponent('$keywords after:$afterStr');
 
-      final listUri =
-          Uri.parse('$_gmailBase/messages?q=$query&maxResults=50');
-      final listResp = await http.get(
-        listUri,
-        headers: {'Authorization': 'Bearer $token'},
-      );
-      if (listResp.statusCode == 401) {
-        // Token expired — silently skip, user must re-auth
-        return [];
-      }
-      if (listResp.statusCode != 200) return [];
+      final refunds = <RefundItem>[];
+      final orders = <OrderItem>[];
+      final seen = <String>{};
 
-      final listData = jsonDecode(listResp.body) as Map<String, dynamic>;
-      final messages = (listData['messages'] as List<dynamic>?) ?? [];
+      for (final isOrderQuery in [false, true]) {
+        final ids = await _listIds(
+            token, Uri.encodeComponent('${isOrderQuery ? _orderQuery : _refundQuery} after:$after'));
+        for (final id in ids) {
+          if (!seen.add(id)) continue; // already handled by the other query
+          final detail = await _fetch(token, id);
+          if (detail == null) continue;
 
-      final items = <RefundItem>[];
-      for (final msg in messages) {
-        // Only accept well-formed alphanumeric message IDs from the API
-        final rawId = msg['id'];
-        if (rawId is! String) continue;
-        final id = rawId.replaceAll(RegExp(r'[^a-zA-Z0-9_\-]'), '');
-        if (id.isEmpty || id.length > 64) continue;
+          // Cap body at 5 KB before passing to the parsers
+          var body = _extractPlainText(detail);
+          if (body.length > 5000) body = body.substring(0, 5000);
+          if (body.isEmpty) continue;
 
-        final detailUri =
-            Uri.parse('$_gmailBase/messages/$id?format=full');
-        final detailResp = await http.get(
-          detailUri,
-          headers: {'Authorization': 'Bearer $token'},
-        );
-        if (detailResp.statusCode != 200) continue;
+          final dateMs = int.tryParse((detail['internalDate'] as String?) ?? '') ?? 0;
+          final date =
+              dateMs > 0 ? DateTime.fromMillisecondsSinceEpoch(dateMs) : DateTime.now();
+          final senderAddr = _extractSender(detail);
 
-        Map<String, dynamic> detail;
-        try {
-          detail = jsonDecode(detailResp.body) as Map<String, dynamic>;
-        } on FormatException {
-          continue;
+          final refund = _detector.parseRefund(
+            id: 'email_$id',
+            sourceText: body,
+            sender: senderAddr,
+            senderAddress: senderAddr, // raw email address for deep-link
+            source: RefundSource.email,
+            date: date,
+          );
+          if (refund != null) {
+            refunds.add(refund);
+            continue;
+          }
+          final order = _orderDetector.parseOrder(
+            id: 'email_order_$id',
+            sourceText: body,
+            sender: senderAddr,
+            senderAddress: senderAddr,
+            source: RefundSource.email,
+            date: date,
+          );
+          if (order != null) orders.add(order);
         }
-
-        // Cap body at 5 KB before passing to the parser
-        var body = _extractPlainText(detail);
-        if (body.length > 5000) body = body.substring(0, 5000);
-        if (body.isEmpty) continue;
-
-        final dateMs =
-            int.tryParse((detail['internalDate'] as String?) ?? '') ?? 0;
-        final date = dateMs > 0
-            ? DateTime.fromMillisecondsSinceEpoch(dateMs)
-            : DateTime.now();
-
-        final senderAddr = _extractSender(detail);
-        final item = _detector.parseRefund(
-          id: 'email_$id',
-          sourceText: body,
-          sender: senderAddr,
-          senderAddress: senderAddr, // raw email address for deep-link
-          source: RefundSource.email,
-          date: date,
-        );
-        if (item != null) items.add(item);
       }
-      return items;
+      return ScanResult(refunds: refunds, orders: orders);
     } on http.ClientException {
-      return [];
+      return ScanResult.empty;
     } catch (_) {
-      return [];
+      return ScanResult.empty;
+    }
+  }
+
+  /// Message ids matching [encodedQuery]; empty on any API problem.
+  Future<List<String>> _listIds(String token, String encodedQuery) async {
+    final resp = await http.get(
+      Uri.parse('$_gmailBase/messages?q=$encodedQuery&maxResults=50'),
+      headers: {'Authorization': 'Bearer $token'},
+    );
+    if (resp.statusCode != 200) return []; // 401: token expired - user must re-auth
+    final data = jsonDecode(resp.body) as Map<String, dynamic>;
+    final out = <String>[];
+    for (final msg in (data['messages'] as List<dynamic>?) ?? const []) {
+      final raw = msg['id'];
+      if (raw is! String) continue;
+      // Only accept well-formed alphanumeric message IDs from the API
+      final id = raw.replaceAll(RegExp(r'[^a-zA-Z0-9_\-]'), '');
+      if (id.isNotEmpty && id.length <= 64) out.add(id);
+    }
+    return out;
+  }
+
+  Future<Map<String, dynamic>?> _fetch(String token, String id) async {
+    final resp = await http.get(
+      Uri.parse('$_gmailBase/messages/$id?format=full'),
+      headers: {'Authorization': 'Bearer $token'},
+    );
+    if (resp.statusCode != 200) return null;
+    try {
+      return jsonDecode(resp.body) as Map<String, dynamic>;
+    } on FormatException {
+      return null;
     }
   }
 

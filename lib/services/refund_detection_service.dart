@@ -1,8 +1,21 @@
 import '../models/refund_item.dart';
+import 'ml/refund_ml.dart';
+import 'ml/refund_ml_engine.dart';
 
 /// Detects refund-related content in raw SMS/email text.
 /// Runs locally on device; no server storage.
 class RefundDetectionService {
+  /// [ml] overrides the app-wide on-device model (used by tests). When both are
+  /// null the service behaves exactly like the original regex-only parser.
+  RefundDetectionService({RefundMlEngine? ml}) : _ml = ml;
+
+  final RefundMlEngine? _ml;
+  RefundMlEngine? get _engine => _ml ?? RefundMl.instance;
+
+  /// When the keyword list matches but the model is unsure, still accept the
+  /// message if the model probability is at least this high. Tune with real data.
+  static const double keywordAssistFloor = 0.35;
+
   static const _refundKeywords = [
     'refund',
     'refunded',
@@ -30,13 +43,16 @@ class RefundDetectionService {
   /// Mapping from raw detected prefix to a clean symbol.
   static String _normaliseCurrency(String raw) {
     final t = raw.trim().toUpperCase();
-    if (t.startsWith('RS') || t == 'INR' || t == '₹') return '₹';
-    if (t == '\$') return '\$';
-    if (t == '€') return '€';
-    if (t == '£') return '£';
+    if (t.startsWith('RS') || t == 'INR' || t == 'RUPEES' || t == '/-' || t == '₹') return '₹';
+    if (t == '\$' || t == 'USD') return '\$';
+    if (t == '€' || t == 'EUR') return '€';
+    if (t == '£' || t == 'GBP') return '£';
     if (t == '¥') return '¥';
     return raw.trim();
   }
+
+  /// Public wrapper: maps a raw currency token (`rs.`, `inr`, `usd`...) to a symbol.
+  String normaliseCurrencyToken(String raw) => _normaliseCurrency(raw);
 
   static final _orderIdRegex = RegExp(
     r'(?:order|ref|reference|confirmation)\s*#?\s*(\d{4,})',
@@ -140,6 +156,61 @@ class RefundDetectionService {
   String? extractOrderId(String text) {
     final match = _orderIdRegex.firstMatch(text);
     return match?.group(1);
+  }
+
+  static final _futureCue = RegExp(
+    r'will be|will reflect|will get|will come|will arrive|will reach|shortly|'
+    r'expect|within\s+\d|in\s+\d+(?:\s*-\s*\d+)?\s+(?:business |working )?days|'
+    r'eta\b|initiated|pending|approved and|being (?:processed|sent)|on its way|'
+    r'once the item|if you',
+    caseSensitive: false,
+  );
+  static final _doneCue = RegExp(
+    r'has been (?:successfully )?(?:credited|refunded|reversed|returned|added)|'
+    r'have been (?:credited|refunded|reversed)|was (?:credited|refunded|reversed)|'
+    r'(?:successfully|already) (?:credited|refunded|reversed)|credited back|'
+    r'refund (?:is )?(?:complete|completed)|credit alert|received from|'
+    r'you have been refunded|we(?:.ve| have) (?:refunded|reversed|returned|credited)',
+    caseSensitive: false,
+  );
+
+  /// Completed only when the message states the money has arrived and does not
+  /// also promise it for later ("has been initiated ... will be credited").
+  RefundStatus inferStatus(String text) {
+    if (_doneCue.hasMatch(text) && !_futureCue.hasMatch(text)) {
+      return RefundStatus.completed;
+    }
+    return RefundStatus.processing;
+  }
+
+  static final _etaRange = RegExp(
+    r'(\d{1,2})\s*(?:-|–|to)\s*(\d{1,2})\s*(business|working)?\s*days?',
+    caseSensitive: false,
+  );
+  static final _etaSingle = RegExp(
+    r'(?:within|in|by|after|upto|up to|takes?)\s+(\d{1,2})\s*(business|working)?\s*days?',
+    caseSensitive: false,
+  );
+
+  /// Parses promised timelines such as "within 5-7 business days" into calendar
+  /// days (business days x 7/5, rounded up). Null when nothing is stated.
+  int? extractEstimatedDays(String text) {
+    final r = _etaRange.firstMatch(text);
+    int? n;
+    var business = false;
+    if (r != null) {
+      final a = int.parse(r.group(1)!), b = int.parse(r.group(2)!);
+      n = a > b ? a : b;
+      business = r.group(3) != null;
+    } else {
+      final m = _etaSingle.firstMatch(text);
+      if (m != null) {
+        n = int.parse(m.group(1)!);
+        business = m.group(2) != null;
+      }
+    }
+    if (n == null || n <= 0 || n > 60) return null;
+    return business ? (n * 7 / 5).ceil() : n;
   }
 
   /// Infers category from sender or content (best-effort).
@@ -247,11 +318,27 @@ class RefundDetectionService {
     required RefundSource source,
     DateTime? date,
   }) {
-    if (!looksLikeRefund(sourceText)) return null;
-    final amount = extractAmount(sourceText);
+    final ml = _engine;
+    final keyword = looksLikeRefund(sourceText);
+    final bool isRefund;
+    if (ml == null) {
+      isRefund = keyword;
+    } else {
+      final p = ml.refundProbability(sourceText);
+      isRefund = p >= ml.docThreshold || (keyword && p >= keywordAssistFloor);
+    }
+    if (!isRefund) return null;
+
+    // ML picks the refund amount / order id out of several candidates using
+    // surrounding context; regex remains the fallback when it is unsure.
+    final mlAmount = ml?.extractAmount(sourceText);
+    final amount = mlAmount?.value ?? extractAmount(sourceText);
     if (amount == null || amount <= 0 || amount > 9999999) return null;
-    final currency = extractCurrency(sourceText);
-    final orderId = extractOrderId(sourceText);
+    final currency = mlAmount != null
+        ? _normaliseCurrency(mlAmount.currency)
+        : extractCurrency(sourceText);
+    final orderId = ml?.extractOrderId(sourceText) ?? extractOrderId(sourceText);
+    final status = inferStatus(sourceText);
     final merchant = sender ?? 'Unknown';
     final category = inferCategory(merchant, sourceText);
     final bankName = extractBankName(sourceText);
@@ -261,7 +348,8 @@ class RefundDetectionService {
       id: id,
       merchantName: merchant,
       amount: amount,
-      status: RefundStatus.processing,
+      status: status,
+      estimatedDays: extractEstimatedDays(sourceText),
       source: source,
       currency: currency,
       orderId: orderId,

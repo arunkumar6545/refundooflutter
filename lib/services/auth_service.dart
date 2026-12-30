@@ -131,7 +131,14 @@ class AuthService {
     _guestChecked = false;
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_keySignedIn);
-    await _secureStorage.deleteAll();
+    // Remove only identity + mail-sync access. deleteAll() would also wipe the
+    // user's refunds and orders, which live in the same secure storage.
+    for (final key in [
+      _secKeyName, _secKeyEmail, _secKeyPhoto, _secKeyGuest,
+      'email_sync_accounts_v2', 'email_sync_account_sec',
+    ]) {
+      await _secureStorage.delete(key: key);
+    }
   }
 
   Future<void> _persistUser(GoogleSignInAccount account) async {

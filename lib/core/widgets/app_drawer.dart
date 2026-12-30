@@ -120,6 +120,14 @@ class _AppDrawerState extends State<AppDrawer> {
                   onTap: () => _go(context, '/dashboard'),
                 ),
                 _DrawerItem(
+                  icon: Icons.shopping_bag_outlined,
+                  label: 'My Orders',
+                  active: widget.currentRoute == '/orders',
+                  badge: 'New',
+                  sublabel: 'Where you bought things',
+                  onTap: () => _go(context, '/orders'),
+                ),
+                _DrawerItem(
                   icon: Icons.add_circle_outline_rounded,
                   label: 'Add Refund',
                   active: widget.currentRoute == '/add-refund',
